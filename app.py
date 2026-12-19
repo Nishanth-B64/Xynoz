@@ -12,12 +12,15 @@ import re
 import time
 import uuid
 from collections import defaultdict
+from collections.abc import Callable
 from threading import Lock
+from typing import TypeVar
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 import speech_recognition as sr
+import httpx
 from dotenv import load_dotenv
 from flask import Flask, jsonify, redirect, render_template, request
 from flask_socketio import SocketIO, emit as socket_emit, join_room as join_socket_room
@@ -42,7 +45,7 @@ socketio = SocketIO(
 
 MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 FALLBACK_MODEL_NAME = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite")
-VIDEO_ROOMS_ENABLED = os.getenv("VIDEO_ROOMS_ENABLED", "false").strip().lower() in {
+VIDEO_ROOMS_ENABLED = os.getenv("VIDEO_ROOMS_ENABLED", "true").strip().lower() in {
     "1",
     "true",
     "yes",
@@ -61,10 +64,22 @@ _socket_peers: dict[str, dict[str, str]] = defaultdict(dict)
 _socket_peers_lock = Lock()
 _socket_identities: dict[str, tuple[str, str]] = {}
 _supabase: Client | None = None
+T = TypeVar("T")
 
 
 class RoomStorageConfigurationError(RuntimeError):
     pass
+
+
+def retry_room_storage_request(operation: Callable[[], T]) -> T:
+    for attempt in range(3):
+        try:
+            return operation()
+        except httpx.TransportError:
+            if attempt == 2:
+                raise
+            time.sleep(0.15 * (attempt + 1))
+    raise RuntimeError("Room storage retry loop exited unexpectedly.")
 
 
 def supabase_client():
@@ -88,6 +103,12 @@ def supabase_client():
 def handle_room_storage_configuration_error(exc: RoomStorageConfigurationError):
     app.logger.error("%s", exc)
     return error(str(exc), 503)
+
+
+@app.errorhandler(httpx.TransportError)
+def handle_room_storage_transport_error(exc: httpx.TransportError):
+    app.logger.warning("Supabase request failed after retries: %s", exc)
+    return error("Room storage is temporarily unavailable. Please retry.", 503)
 
 
 def supabase_room_table(client):
@@ -177,7 +198,9 @@ def room_member_limit(mode: str) -> int:
 
 
 def active_supabase_room_peers(table, code: str) -> list[dict[str, object]]:
-    rows = table.select("id,peer_id,data").eq("room_code", code).execute().data or []
+    rows = retry_room_storage_request(
+        lambda: table.select("id,peer_id,data").eq("room_code", code).execute()
+    ).data or []
     peer_rows = [row for row in rows if row.get("data", {}).get("type") == "peer"]
     now = time.time()
     stale_ids = []
@@ -192,7 +215,7 @@ def active_supabase_room_peers(table, code: str) -> list[dict[str, object]]:
         else:
             active_rows.append(row)
     if stale_ids:
-        table.delete().in_("id", stale_ids).execute()
+        retry_room_storage_request(lambda: table.delete().in_("id", stale_ids).execute())
     return active_rows
 
 
@@ -312,12 +335,12 @@ def room_message_history(code: str) -> list[dict[str, object]]:
     if client:
         try:
             rows = (
-                client.table("room_messages")
-                .select("payload")
-                .eq("room_code", code)
-                .order("created_at", desc=True)
-                .limit(MAX_ROOM_HISTORY)
-                .execute()
+                retry_room_storage_request(lambda: client.table("room_messages")
+                    .select("payload")
+                    .eq("room_code", code)
+                    .order("created_at", desc=True)
+                    .limit(MAX_ROOM_HISTORY)
+                    .execute())
                 .data
                 or []
             )
@@ -336,7 +359,7 @@ def store_room_message(code: str, peer_id: str, message: dict[str, object]) -> N
     client = supabase_client()
     if client:
         try:
-            client.table("room_messages").upsert(
+            retry_room_storage_request(lambda: client.table("room_messages").upsert(
                 {
                     "event_id": message["id"],
                     "room_code": code,
@@ -345,7 +368,7 @@ def store_room_message(code: str, peer_id: str, message: dict[str, object]) -> N
                 },
                 on_conflict="event_id",
                 ignore_duplicates=True,
-            ).execute()
+            ).execute())
         except Exception as exc:
             if supabase_room_messages_missing(exc):
                 raise room_messages_schema_error(exc) from exc
@@ -447,14 +470,16 @@ def store_room_signal(
     if client:
         if os.getenv("SUPABASE_ROOM_TABLE", "rooms") == "rooms":
             try:
-                accepted = client.rpc("send_room_signal", {
-                    "p_room_code": code,
-                    "p_sender": sender,
-                    "p_recipient": recipient,
-                    "p_message": signal_item["message"],
-                    "p_signal_id": signal_item["id"],
-                    "p_created": signal_item["created"],
-                }).execute().data
+                accepted = retry_room_storage_request(
+                    lambda: client.rpc("send_room_signal", {
+                        "p_room_code": code,
+                        "p_sender": sender,
+                        "p_recipient": recipient,
+                        "p_message": signal_item["message"],
+                        "p_signal_id": signal_item["id"],
+                        "p_created": signal_item["created"],
+                    }).execute().data
+                )
             except Exception as exc:
                 if not supabase_rpc_missing(exc):
                     raise
@@ -463,7 +488,9 @@ def store_room_signal(
                 return bool(accepted)
 
         table = supabase_room_table(client)
-        rows = table.select("peer_id,data").eq("room_code", code).execute().data or []
+        rows = retry_room_storage_request(
+            lambda: table.select("peer_id,data").eq("room_code", code).execute()
+        ).data or []
         peers = {
             row["peer_id"]
             for row in rows
@@ -471,7 +498,7 @@ def store_room_signal(
         }
         if sender not in peers or recipient not in peers:
             return False
-        table.insert({
+        retry_room_storage_request(lambda: table.insert({
             "room_code": code,
             "peer_id": recipient,
             "data": {
@@ -482,7 +509,7 @@ def store_room_signal(
                 "message": signal_item["message"],
                 "created": signal_item["created"],
             },
-        }).execute()
+        }).execute())
         return True
 
     with _rooms_lock:
@@ -630,12 +657,40 @@ def relay_socket_signal(data):
         {"id": signal_item["id"], "from": sender, "to": recipient, "message": message},
         to=socket_peer_room(code, recipient),
     )
-    publish_realtime_event(
-        code,
-        "room-signal",
-        {"id": signal_item["id"], "from": sender, "to": recipient, "message": message},
-    )
+    try:
+        publish_realtime_event(
+            code,
+            "room-signal",
+            {"id": signal_item["id"], "from": sender, "to": recipient, "message": message},
+        )
+    except RoomStorageConfigurationError as exc:
+        app.logger.warning("Signal persisted; realtime delivery unavailable: %s", exc)
     return {"ok": True}
+
+
+def build_room_control_event(
+    code: str,
+    peer_id: str,
+    member: dict[str, object],
+    submitted: dict[str, object],
+) -> tuple[dict[str, object] | None, str | None]:
+    event_type = submitted.get("type")
+    event: dict[str, object] = {
+        "id": str(submitted.get("id") or uuid.uuid4())[:80],
+        "type": event_type,
+        "senderId": peer_id,
+        "sender": str(member.get("name", "Guest")),
+    }
+    if event_type == "chat-delete":
+        target_id = str(submitted.get("targetId", ""))[:80]
+        if not target_id or not remove_room_message(code, peer_id, target_id):
+            return None, "You can only delete your own messages."
+        event["targetId"] = target_id
+    elif event_type == "camera-status" and isinstance(submitted.get("cameraOn"), bool):
+        event["cameraOn"] = submitted["cameraOn"]
+    else:
+        return None, "Unsupported room event."
+    return event, None
 
 
 @socketio.on("room:event")
@@ -667,22 +722,11 @@ def handle_socket_room_event(data):
             return {"ok": False, "error": str(exc)}
         return {"ok": True}
 
-    message_id = str(submitted.get("id") or uuid.uuid4())
-    event: dict[str, object] = {
-        "id": message_id[:80],
-        "type": event_type,
-        "senderId": peer_id,
-        "sender": str(member.get("name", "Guest")),
-    }
-    if event_type == "chat-delete":
-        target_id = str(submitted.get("targetId", ""))[:80]
-        if not target_id or not remove_room_message(code, peer_id, target_id):
-            return {"ok": False, "error": "You can only delete your own messages."}
-        event["targetId"] = target_id
-    elif event_type == "camera-status" and isinstance(submitted.get("cameraOn"), bool):
-        event["cameraOn"] = submitted["cameraOn"]
-    else:
-        return {"ok": False, "error": "Unsupported room event."}
+    event, validation_error = build_room_control_event(
+        code, peer_id, member, submitted
+    )
+    if validation_error or event is None:
+        return {"ok": False, "error": validation_error or "Invalid room event."}
 
     try:
         socket_emit("room:event", event, to=socket_room(code), skip_sid=request.sid)
@@ -925,7 +969,7 @@ def send_signal():
     try:
         publish_realtime_event(code, "room-signal", packet)
     except RoomStorageConfigurationError as exc:
-        return error(str(exc), 503)
+        app.logger.warning("Signal persisted; realtime delivery unavailable: %s", exc)
     return jsonify({"ok": True})
 
 
@@ -958,6 +1002,30 @@ def post_room_chat_message():
     return jsonify({"ok": True})
 
 
+@app.post("/api/rooms/events")
+def post_room_event():
+    data = request.get_json(silent=True) or {}
+    code = room_code(str(data.get("room", "")))
+    peer_id = str(data.get("peerId", ""))[:80]
+    submitted = data.get("message")
+    if not code or not peer_id or not isinstance(submitted, dict):
+        return error("Invalid room event.")
+    member = room_peer(code, peer_id)
+    if not member:
+        return error("Join the room before sending events.", 403)
+    event, validation_error = build_room_control_event(
+        code, peer_id, member, submitted
+    )
+    if validation_error or event is None:
+        return error(validation_error or "Invalid room event.")
+    try:
+        publish_realtime_event(code, "room-event", event)
+    except RoomStorageConfigurationError as exc:
+        app.logger.error("Room event delivery failed: %s", exc)
+        return error(str(exc), 503)
+    return jsonify({"ok": True})
+
+
 @app.get("/api/rooms/poll")
 def poll_room():
     code = room_code(request.args.get("room", ""))
@@ -968,10 +1036,12 @@ def poll_room():
     if client:
         if os.getenv("SUPABASE_ROOM_TABLE", "rooms") == "rooms":
             try:
-                result = client.rpc("poll_room", {
-                    "p_room_code": code,
-                    "p_peer_id": peer_id,
-                }).execute().data
+                result = retry_room_storage_request(
+                    lambda: client.rpc("poll_room", {
+                        "p_room_code": code,
+                        "p_peer_id": peer_id,
+                    }).execute().data
+                )
             except Exception as exc:
                 if not supabase_rpc_missing(exc):
                     raise
@@ -982,24 +1052,30 @@ def poll_room():
                 result["messages"] = room_message_history(code)
                 return jsonify(result)
         table = supabase_room_table(client)
-        rows = table.select("id,peer_id,data").eq("room_code", code).execute().data or []
+        rows = retry_room_storage_request(
+            lambda: table.select("id,peer_id,data").eq("room_code", code).execute()
+        ).data or []
         stale_ids = [
             row["id"] for row in rows
             if row.get("data", {}).get("type") == "peer"
             and time.time() - float(row["data"].get("seen", 0)) >= SIGNAL_TTL_SECONDS
         ]
         if stale_ids:
-            table.delete().in_("id", stale_ids).execute()
+            retry_room_storage_request(lambda: table.delete().in_("id", stale_ids).execute())
             rows = [row for row in rows if row["id"] not in stale_ids]
         member = next((row for row in rows if row["peer_id"] == peer_id and row.get("data", {}).get("type") == "peer"), None)
         if not member:
             return error("Room session expired. Join again.", 404)
         member["data"]["seen"] = time.time()
-        table.update({"data": member["data"]}).eq("id", member["id"]).execute()
+        retry_room_storage_request(
+            lambda: table.update({"data": member["data"]}).eq("id", member["id"]).execute()
+        )
         signal_rows = [row for row in rows if row.get("data", {}).get("type") == "signal" and row.get("data", {}).get("to") == peer_id]
         received = [row["data"] | {"id": row["data"].get("id", row["id"])} for row in signal_rows]
         if signal_rows:
-            table.delete().in_("id", [row["id"] for row in signal_rows]).execute()
+            retry_room_storage_request(
+                lambda: table.delete().in_("id", [row["id"] for row in signal_rows]).execute()
+            )
         peers_data = [row for row in rows if row.get("data", {}).get("type") == "peer"]
         peers = [{"id": row["peer_id"], "name": row["data"].get("name", "Guest")} for row in peers_data if row["peer_id"] != peer_id]
     else:

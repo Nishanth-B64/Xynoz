@@ -536,12 +536,20 @@ async function broadcastChatMessage(message) {
     }
   }
 
-  if (!state.roomJoined || !['chat-text', 'chat-code', 'chat-file'].includes(message.type)) {
+  if (!state.roomJoined) {
     showToast('Live chat is reconnecting. Please try again shortly.', '⚠️');
     return false;
   }
+  const chatMessageTypes = ['chat-text', 'chat-code', 'chat-file'];
+  const roomEventTypes = ['camera-status', 'chat-delete'];
+  const endpoint = chatMessageTypes.includes(message.type)
+    ? '/api/rooms/chat'
+    : roomEventTypes.includes(message.type)
+      ? '/api/rooms/events'
+      : null;
+  if (!endpoint) return false;
   try {
-    await api('/api/rooms/chat', {
+    await api(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -586,13 +594,21 @@ function handleRoomEvent(message) {
 function updateChatStatus() {
   const count = state.peers.size;
   if ($('chatStatus')) {
-    $('chatStatus').textContent = state.socketReady
-      ? `${count} participant${count === 1 ? '' : 's'} connected`
-      : state.roomJoined
-        ? state.realtimeReady
-          ? 'Chat active · backup link'
-          : 'Chat active · restoring live link'
-        : 'Connecting…';
+    if (!state.chatOnly && state.roomJoined) {
+      $('chatStatus').textContent = state.pollError
+        ? 'Reconnecting…'
+        : count
+          ? `${count} participant${count === 1 ? '' : 's'} connected`
+          : 'Waiting for partner';
+    } else {
+      $('chatStatus').textContent = state.socketReady
+        ? `${count} participant${count === 1 ? '' : 's'} connected`
+        : state.roomJoined
+          ? state.realtimeReady
+            ? 'Chat active · backup link'
+            : 'Chat active · restoring live link'
+          : 'Connecting…';
+    }
   }
   setChatControlsEnabled(state.roomJoined);
 }
@@ -911,6 +927,14 @@ async function offerPeer(peer) {
   const pc = makePeerConnection(peer);
   pc._peerId = peer.id;
   if (pc._offerInProgress || pc.signalingState !== 'stable') return;
+  const transceiverKinds = new Set(
+    pc.getTransceivers().map(transceiver => transceiver.receiver.track.kind)
+  );
+  for (const kind of ['audio', 'video']) {
+    if (!transceiverKinds.has(kind)) {
+      pc.addTransceiver(kind, { direction: 'recvonly' });
+    }
+  }
   pc._offerInProgress = true;
   try {
     const offer = await pc.createOffer();
@@ -1028,7 +1052,7 @@ function startPolling() {
 }
 
 function startSocketSignaling() {
-  if (!window.SOCKET_SIGNALING_ENABLED || typeof window.io !== 'function') return;
+  if (!state.chatOnly || !window.SOCKET_SIGNALING_ENABLED || typeof window.io !== 'function') return;
 
   const socket = window.io(window.location.origin, {
     path: '/socket.io',
@@ -1059,7 +1083,6 @@ function startSocketSignaling() {
       state.signalError = '';
       updateChatStatus();
       updateCallStatus();
-      if (!state.chatOnly) sendCameraStatus(Boolean(state.stream?.getVideoTracks().length));
     });
   });
   socket.on('room:signal', (packet) => {
@@ -1151,6 +1174,15 @@ async function initRoomPage() {
       if (!state.chatOnly) makePeerConnection(peer);
     });
     if (state.chatOnly) setCallStatus('P2P chat room · no camera or microphone');
+    if (!state.chatOnly) {
+      try {
+        setCallStatus(state.peers.size ? 'Starting camera & audio…' : 'Waiting for participant (1/2)');
+        await getMedia();
+      } catch (err) {
+        console.warn('Media setup failed:', err);
+        showToast('Joined without camera or microphone. Check browser permissions.', '⚠️');
+      }
+    }
     try {
       await startSupabaseRoomChannel();
     } catch (error) {
@@ -1159,6 +1191,9 @@ async function initRoomPage() {
     }
     startSocketSignaling();
     startPolling();
+    if (!state.chatOnly) {
+      sendCameraStatus(Boolean(state.stream?.getVideoTracks().length));
+    }
   } catch (err) {
     setCallStatus(`Error: ${err.message}`);
     showToast(err.message, '⚠️');
@@ -1171,16 +1206,6 @@ async function initRoomPage() {
     checkGrammar($('manualTranscript')?.value || '');
   });
 
-  // Device permissions should not prevent the peer from joining the room.
-  if (!state.chatOnly) {
-    try {
-      setCallStatus(state.peers.size ? 'Starting camera & audio…' : 'Waiting for participant (1/2)');
-      await getMedia();
-    } catch (err) {
-      console.warn('Media setup failed:', err);
-      showToast('Joined without camera or microphone. Check browser permissions.', '⚠️');
-    }
-  }
   updateCallStatus();
   showToast(`Joined room ${state.room}`, '🎉');
 
