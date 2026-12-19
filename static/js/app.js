@@ -594,20 +594,14 @@ function handleRoomEvent(message) {
 function updateChatStatus() {
   const count = state.peers.size;
   if ($('chatStatus')) {
-    if (!state.chatOnly && state.roomJoined) {
+    if (state.roomJoined) {
       $('chatStatus').textContent = state.pollError
         ? 'Reconnecting…'
         : count
           ? `${count} participant${count === 1 ? '' : 's'} connected`
           : 'Waiting for partner';
     } else {
-      $('chatStatus').textContent = state.socketReady
-        ? `${count} participant${count === 1 ? '' : 's'} connected`
-        : state.roomJoined
-          ? state.realtimeReady
-            ? 'Chat active · backup link'
-            : 'Chat active · restoring live link'
-          : 'Connecting…';
+      $('chatStatus').textContent = 'Connecting…';
     }
   }
   setChatControlsEnabled(state.roomJoined);

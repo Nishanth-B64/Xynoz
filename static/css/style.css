@@ -196,6 +196,30 @@ a {
   background-color: var(--bg-hover);
 }
 
+.nav-developer-link {
+  display: inline-flex;
+  align-items: center;
+  padding: 6px 9px;
+  border: 1px solid var(--indigo-500);
+  border-radius: var(--radius-sm);
+  color: var(--indigo-500);
+  background: var(--indigo-surface);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  transition: background-color 0.2s;
+}
+
+.nav-developer-link:hover {
+  background: var(--bg-hover);
+}
+
+.nav-developer-link:focus-visible {
+  outline: 3px solid var(--indigo-500);
+  outline-offset: 2px;
+}
+
 .nav-btn-action {
   background: var(--emerald-surface);
   color: var(--emerald-400);
